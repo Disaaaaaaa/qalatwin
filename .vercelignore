@@ -1,0 +1,7 @@
+.git
+.venv
+.vercel
+__pycache__
+**/__pycache__
+.streamlit/secrets.toml
+heat_model.joblib

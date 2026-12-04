@@ -4,8 +4,6 @@ import json
 import folium
 import networkx as nx
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
 import requests
 import streamlit as st
 from streamlit_folium import st_folium
@@ -32,6 +30,10 @@ st.markdown("""
 div[data-testid="stIFrame"] iframe {border-radius:12px}
 [data-testid="stDeckGlJsonChart"] {background:#122627;border-radius:16px;overflow:hidden}
 [data-testid="stMetric"] {padding:.75rem .9rem}
+@keyframes scenario-change {from {width:var(--before)} to {width:var(--after)}}
+.scenario-track {background:#e3eeea;border-radius:6px;height:9px;margin:4px 0 12px;overflow:hidden}
+.scenario-bar {height:100%;border-radius:6px;width:var(--after);animation:scenario-change .8s ease-out}
+@media (prefers-reduced-motion:reduce) {.scenario-bar {animation:none}}
 </style>
 """, unsafe_allow_html=True)
 
@@ -508,15 +510,14 @@ elif S.page in (3,4):
                 map_rows = frame.assign(heat=frame.heat.where(frame.index!=row.name,row.heat))
                 scene = climate_scene(map_rows, "heat", color, row.name, focus=(row.lat,row.lon))
                 st.pydeck_chart(scene, key=f"sim_{label}", height=330)
-        # Animate modelled values between the two states.
-        fields = ["heat","shade","green"]
-        bar = lambda f: go.Bar(x=[names[k] for k in fields], y=[zone[k]+f*(after[k]-zone[k]) for k in fields],
-                               marker_color=["#ef8c49","#087F6D","#5eaf8b"])
-        fig = go.Figure(data=[bar(0)], frames=[go.Frame(data=[bar(i/20)]) for i in range(21)])
-        fig.update_layout(yaxis_range=[0,100], height=270, margin=dict(t=10,b=10),
-                          updatemenus=[dict(type="buttons", buttons=[dict(label=f"{before_label} → {after_label}",
-                          method="animate", args=[None, dict(fromcurrent=False,frame=dict(duration=40,redraw=True))])])])
-        st.plotly_chart(fig, width="stretch")
+        for field, fill in zip(("heat", "shade", "green"), ("#ef8c49", "#087F6D", "#5eaf8b")):
+            initial, updated = float(zone[field]), float(after[field])
+            st.markdown(
+                f'<div>{names[field]} · {initial:.1f} → {updated:.1f}</div>'
+                f'<div class="scenario-track" aria-hidden="true"><div class="scenario-bar" '
+                f'style="--before:{initial}%;--after:{updated}%;background:{fill}"></div></div>',
+                unsafe_allow_html=True,
+            )
         comparison(after,cost,water,"qala-before-after")
         name = st.text_input(t("Название сценария","Сценарий атауы","Scenario name"), max_chars=80, key="scenario_name")
         if st.button(t("Сохранить сценарий","Сценарийді сақтау","Save scenario"), disabled=not name.strip()):
@@ -588,10 +589,8 @@ else:
                  "Нақты микроклиматты бағалау үшін тәуелсіз далалық өлшеулер қажет. Бұл нұсқада Sentinel-2, Landsat және нақты метеодеректер жоқ.",
                  "Real-world performance requires independent field measurements. Sentinel-2, Landsat and observed weather are unavailable in this version."))
     chart = pd.DataFrame({"feature":[names[k] for k in FEATURES],"weight":model.feature_importances_}).sort_values("weight")
-    fig = px.bar(chart,x="weight",y="feature",orientation="h",color_discrete_sequence=["#087F6D"],
-                 labels={"weight":t("Важность","Маңыздылық","Importance"),"feature":""})
-    fig.update_layout(height=300,margin=dict(t=10,b=5))
-    st.plotly_chart(fig,width="stretch")
+    st.bar_chart(chart, x="feature", y="weight", horizontal=True, color="#087F6D",
+                 x_label=t("Важность","Маңыздылық","Importance"), y_label="")
     zone = pick_zone()
     gain = st.slider(t("Дополнительная тень, п.п.","Қосымша көлеңке, п.т.","Additional shade, pp"),0,60,15)
     adjusted = zone[FEATURES].copy()

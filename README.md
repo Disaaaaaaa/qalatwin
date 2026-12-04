@@ -29,9 +29,13 @@ python -m streamlit run app.py
 
 ## Публикация
 
-После помещения исходников в репозиторий GitHub создайте приложение в Streamlit Community Cloud. Укажите ветку репозитория, файл `app.py` и Python 3.12 в Advanced settings. Публичный режим задаётся в настройках приложения. Секреты для текущей конфигурации не требуются.
+Vercel запускает `api/server.py` как ASGI-приложение Python. Приложение использует Fluid Compute для WebSocket-сессий Streamlit. Секреты для текущей конфигурации не требуются.
 
-[Инструкция Streamlit Community Cloud](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy)
+```sh
+vercel deploy --prod --project qalatwin
+```
+
+Веб-сессия привязана к экземпляру функции. Скачайте важные сценарии в JSON перед закрытием вкладки или при длительной работе.
 
 ### Геометрия 3D-карты
 
