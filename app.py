@@ -21,6 +21,7 @@ st.markdown("""
 [data-testid="stSidebar"] h1,[data-testid="stSidebar"] label,
 [data-testid="stSidebar"] p {color:#F8FBFA}
 [data-testid="stSidebar"] button p {color:#123B36}
+[data-testid="stSidebar"] button[kind="primary"] p {color:white}
 [data-testid="stMetric"] {background:white;border:1px solid #dce9e4;border-radius:12px;padding:1rem}
 .hero {background:#123B36;color:#D1F3E9;border-radius:16px;padding:clamp(20px,4vw,44px);margin-bottom:1rem}
 .hero h1 {color:#fff;font-size:clamp(26px,4vw,49px);line-height:1.05;padding:8px 0}
@@ -40,7 +41,7 @@ def t(ru, kk, en):
 
 
 pages = [
-    t("Обзор", "Шолу", "Dashboard"), t("Карта жары", "Жылу картасы", "Urban Heat Map"),
+    t("Обзор", "Шолу", "Dashboard"), t("Тепловая карта", "Жылу картасы", "Urban Heat Map"),
     "CoolRoute", t("Симулятор", "Симулятор", "City Simulator"), "Water-Smart Optimizer",
     t("Приоритетные зоны", "Басым аймақтар", "Priority Zones"), t("ИИ и данные", "ЖИ және деректер", "AI & Data Center"),
 ]
@@ -158,7 +159,7 @@ def legend(layer):
 
 
 def base_map(center=CENTER, zoom=13):
-    return folium.Map(location=center, zoom_start=zoom, tiles="CartoDB positron",
+    return folium.Map(location=center, zoom_start=zoom, tiles="OpenStreetMap",
                       control_scale=True, prefer_canvas=True)
 
 
@@ -352,11 +353,11 @@ elif S.page == 2:
                 "Select endpoint A or B, then click the map.")
     st.caption(caption)
     a,b,c = st.columns(3)
-    endpoint = a.radio(t("Точка", "Нүкте", "Endpoint"), ["A","B"], horizontal=True)
+    endpoint = a.radio(t("Точка", "Нүкте", "Endpoint"), ["A","B"], horizontal=True, key="route_endpoint")
     mode = b.radio(t("Передвижение", "Қозғалыс", "Travel mode"), ["walk","bike"],
                    format_func=lambda v: t("Пешком","Жаяу","Walking") if v=="walk" else t("Велосипед","Велосипед","Cycling"),
-                   horizontal=True)
-    sensitivity = c.slider(t("Чувствительность к жаре","Жылуға сезімталдық","Heat sensitivity"), 0.0, 8.0, 3.0)
+                   horizontal=True, key="route_mode")
+    sensitivity = c.slider(t("Чувствительность к жаре","Жылуға сезімталдық","Heat sensitivity"), 0.0, 8.0, 3.0, key="route_sensitivity")
     s,w,n,e = BOUNDS
     start = S.endpoints.get("A",(s+.007,w+.012))
     stop = S.endpoints.get("B",(n-.007,e-.012))
@@ -475,7 +476,7 @@ elif S.page in (3,4):
                           method="animate", args=[None, dict(fromcurrent=False,frame=dict(duration=40,redraw=True))])])])
         st.plotly_chart(fig, width="stretch")
         comparison(after,cost,water,"qala-before-after")
-        name = st.text_input(t("Название сценария","Сценарий атауы","Scenario name"), max_chars=80)
+        name = st.text_input(t("Название сценария","Сценарий атауы","Scenario name"), max_chars=80, key="scenario_name")
         if st.button(t("Сохранить сценарий","Сценарийді сақтау","Save scenario"), disabled=not name.strip()):
             S.scenarios.append(dict(name=name.strip(), zone=zone.name,
                 date=datetime.now(timezone.utc).isoformat(), amounts=dict(zip(labels,S.amounts)),
@@ -498,11 +499,11 @@ elif S.page in (3,4):
                                    "qala-scenarios.json","application/json")
     else:
         a,b,c = st.columns(3)
-        budget = a.number_input(names["cost"], min_value=0, max_value=100_000_000, value=1_500_000, step=50000)
-        water_limit = b.number_input(names["water"], min_value=0, max_value=100_000, value=200, step=10)
-        target = c.slider(t("Цель снижения индекса","Индексті азайту мақсаты","Target index reduction"), 0, 50, 5)
+        budget = a.number_input(names["cost"], min_value=0, max_value=100_000_000, value=1_500_000, step=50000, key="opt_budget")
+        water_limit = b.number_input(names["water"], min_value=0, max_value=100_000, value=200, step=10, key="opt_water")
+        target = c.slider(t("Цель снижения индекса","Индексті азайту мақсаты","Target index reduction"), 0, 50, 5, key="opt_target")
         enabled = st.multiselect(t("Доступные объекты","Қолжетімді нысандар","Available interventions"),
-                                 list(range(len(labels))), default=list(range(len(labels))), format_func=labels.__getitem__)
+                                 list(range(len(labels))), default=list(range(len(labels))), format_func=labels.__getitem__, key="opt_types")
         st.caption(t("Целочисленная модель максимизирует эффект озеленения и тени в пределах лимитов.",
                     "Бүтінсанды модель лимиттер аясында көгалдандыру мен көлеңке әсерін арттырады.",
                     "Integer optimization maximizes a vegetation and shade proxy within both limits."))
