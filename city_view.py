@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import pydeck as pdk
+from math import isfinite
 
 from engine import CENTER
 
@@ -27,7 +28,7 @@ def climate_scene(rows, layer, color, selected, show_buildings=True, show_heat=T
                 [cell.west, cell.north], [cell.west, cell.south]]
         hex_color = color(cell[layer], layer).lstrip("#")
         rgb = [int(hex_color[i:i+2], 16) for i in (0, 2, 4)]
-        features.append({"polygon": ring, "zone": identifier, "value": round(float(cell[layer]), 1),
+        features.append({"polygon": ring, "zone": identifier, "value": round(float(cell[layer]), 2) if isfinite(cell[layer]) else None,
                          "fill": [*rgb, 100],
                          "outline": [225,255,244,235] if identifier == selected else [224,241,232,125],
                          "border": 2.4 if identifier == selected else 1})
@@ -40,7 +41,8 @@ def climate_scene(rows, layer, color, selected, show_buildings=True, show_heat=T
     if show_heat:
         layers.append(pdk.Layer("PolygonLayer", features, id="zones", get_polygon="polygon",
                                 get_fill_color="fill", get_line_color="outline", get_line_width="border",
-                                line_width_units="'pixels'", line_width_min_pixels=1, pickable=True, auto_highlight=True,
+                                line_width_units="'pixels'", line_width_min_pixels=1, transitions={"getFillColor": 650},
+                                pickable=True, auto_highlight=True,
                                 highlight_color=[224,255,237,130]))
     layers.extend([
         pdk.Layer("PathLayer", geography.get("rivers", []), id="river-centerline", get_path="path",

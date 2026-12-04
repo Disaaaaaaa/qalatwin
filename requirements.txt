@@ -4,7 +4,7 @@ folium>=0.19,<1
 networkx>=3.4,<4
 numpy>=2,<3
 pandas>=2.2,<3
-scikit-learn>=1.6,<2
+scikit-learn==1.9.1
 scipy>=1.15,<2
 requests>=2.32,<3
 shapely>=2,<3

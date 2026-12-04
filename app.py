@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import json
+from html import escape
 from pathlib import Path
 
 import folium
@@ -11,8 +12,11 @@ import streamlit as st
 from streamlit_folium import st_folium
 
 from city_view import climate_scene
+from observations import observations, osm_snapshot
+from scenario_io import MAX_SCENARIOS, METRICS, read_archive
 
-from engine import (BOUNDS, CATALOG, CENTER, FEATURES, city, fetch_osm, index_score,
+from engine import (BOUNDS, CATALOG, CENTER, FEATURES, PRIORITY_WEIGHTS, city, fetch_osm, index_score,
+                    priority_components,
                     model_bundle, nearest_zone, optimize, route, simulate)
 
 st.set_page_config(page_title="QalaTwin • Kyzylorda", page_icon="🌿", layout="wide")
@@ -34,8 +38,9 @@ pages = [
     t("Приоритетные зоны", "Басым аймақтар", "Priority Zones"), t("ИИ и данные", "ЖИ және деректер", "AI & Data Center"),
 ]
 for key, value in dict(page=0, zone=None, layer="heat", level="all", scenarios=[],
-                       amounts=[10, 10, 2, 0, 0], endpoints={}, real=False,
-                       size=12, weather=39, weights=[40, 25, 20], inspector_open=True,
+                       amounts=[10, 10, 2, 0, 0], endpoints={}, source_mode="snapshot",
+                       weather_mode="archive",
+                       size=12, weather=39, weights=PRIORITY_WEIGHTS, inspector_open=True,
                        route_sensitivity=3.0, opt_budget=1_500_000, opt_water=200,
                        opt_target=5, opt_types=list(range(5))).items():
     st.session_state.setdefault(key, value)
@@ -74,11 +79,20 @@ def persistent(widget, key, **options):
 
 
 with settings_slot:
-    persistent(st.toggle, "real", label=t("Загрузить объекты OSM", "OSM нысандарын жүктеу", "Load OSM features"))
-    persistent(st.slider, "size", label=t("Ячеек по каждой оси", "Әр осьтегі ұяшық", "Cells along each axis"),
+    source_names = {"snapshot":t("Снимок OSM и спутники","OSM және спутник кесіндісі","OSM and satellite snapshot"),
+                    "live":t("Обновить OSM через Overpass","OSM-ді Overpass арқылы жаңарту","Refresh OSM via Overpass"),
+                    "demo":t("Демонстрация","Демонстрация","Demonstration")}
+    persistent(st.selectbox, "source_mode", label=t("Источники","Дереккөздер","Sources"),
+               options=list(source_names), format_func=source_names.get)
+    persistent(st.slider, "size", label=t("Ячеек по каждой оси","Әр осьтегі ұяшық","Cells along each axis"),
                min_value=6, max_value=22)
-    persistent(st.slider, "weather", label=t("Температурный сценарий, °C", "Температура сценарийі, °C", "Temperature scenario, °C"),
-               min_value=25, max_value=45)
+    weather_names = {"archive":t("Архив ERA5","ERA5 мұрағаты","ERA5 archive"),
+                     "manual":t("Ручной сценарий","Қолмен берілген сценарий","Manual scenario")}
+    persistent(st.selectbox, "weather_mode", label=t("Погода","Ауа райы","Weather"),
+               options=list(weather_names), format_func=weather_names.get)
+    if S.source_mode == "demo" or S.weather_mode == "manual":
+        persistent(st.slider, "weather", label=t("Температурный сценарий, °C","Температура сценарийі, °C","Temperature scenario, °C"),
+                   min_value=25, max_value=45)
 
 
 @st.cache_resource
@@ -88,35 +102,43 @@ def get_model():
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_osm():
-    return fetch_osm()
+    return datetime.now(timezone.utc).isoformat(), fetch_osm()
 
 
 @st.cache_data(max_entries=16, show_spinner=False)
-def dataset(size, weather, osm, _model):
-    return city(size, weather, _model, osm)
+def dataset(size, weather, source_key, _osm, _model):
+    return city(size, weather, _model, _osm, observations() if _osm is not None else None)
 
 
 @st.cache_data(max_entries=24, show_spinner=False)
-def cached_route(frame, _graph, start, stop, mode, sensitivity, real_network=False):
+def cached_route(frame, _graph, start, stop, mode, sensitivity, source_key="demo"):
     return route(frame, _graph, start, stop, mode, sensitivity)
 
 
 model, metrics = get_model()
-osm = None
-if S.real:
+archive = observations()
+osm = None if S.source_mode == "demo" else osm_snapshot()
+source_key = "snapshot" if osm else "demo"
+if S.source_mode == "live":
     try:
-        with st.spinner(t("Загрузка OpenStreetMap…", "OpenStreetMap жүктелуде…", "Loading OpenStreetMap…")):
-            osm = get_osm()
+        with st.spinner(t("Загрузка OpenStreetMap…","OpenStreetMap жүктелуде…","Loading OpenStreetMap…")):
+            source_key, osm = get_osm()
     except (requests.RequestException, ValueError):
-        st.warning(t("Overpass недоступен. Включены демонстрационные данные.",
-                     "Overpass қолжетімсіз. Демонстрациялық деректер қосылды.",
-                     "Overpass is unavailable. Demonstration data is active."))
-frame, graph, social, stops = dataset(S.size, S.weather, osm, model)
+        st.toast(t("Overpass недоступен. Используется резервный набор.",
+                   "Overpass қолжетімсіз. Резервтік деректер пайдаланылды.",
+                   "Overpass is unavailable. The fallback dataset is active."), icon="⚠️")
+use_satellite = osm is not None
+weather = archive["weather"]["temperature_2m"] if use_satellite and S.weather_mode == "archive" else S.weather
+frame, graph, social, stops = dataset(S.size, weather, source_key, osm, model)
 frame["priority"] = index_score(frame, S.weights).round(1)
 if S.zone not in frame.index:
     S.zone = frame.heat.idxmax()
 
 names = {
+    "ndvi": "NDVI",
+    "lst": t("Температура поверхности, °C","Беткі температура, °C","Land surface temperature, °C"),
+    "stop_count": t("Остановки","Аялдамалар","Stops"),
+    "walk_m": t("Пешеходная сеть, м","Жаяу жүргінші желісі, м","Walkable network, m"),
     "heat": t("Тепловой индекс", "Жылу индексі", "Heat load index"),
     "green": t("Озеленение", "Көгалдандыру", "Green coverage"),
     "shade": t("Затенение", "Көлеңке", "Shade coverage"),
@@ -143,17 +165,27 @@ def bucket(value, edges):
     return sum(value >= edge for edge in edges)
 
 
+def layer_edges(layer):
+    return {"priority": priority_edges, "ndvi": [0,.15,.30,.50],
+            "lst": [28,35,42,49]}.get(layer, heat_edges)
+
+
 def color(value, layer):
-    if layer == "priority":
-        return priority_colors[bucket(value, priority_edges)]
-    if layer in ("green", "shade"):
-        return list(reversed(heat_colors))[bucket(value, heat_edges)]
-    return heat_colors[bucket(value, heat_edges)]
+    if pd.isna(value):
+        return "#667a81"
+    palette = priority_colors if layer == "priority" else heat_colors
+    if layer in ("green", "shade", "ndvi"):
+        palette = list(reversed(palette))
+    return palette[bucket(value, layer_edges(layer))]
 
 
 def legend(layer):
-    colors = [color(i, layer) for i in ([0,40,60,75] if layer == "priority" else [0,25,45,60,75])]
-    labels = categories if layer == "priority" else ["0–24", "25–44", "45–59", "60–74", "75–100"]
+    edges = layer_edges(layer)
+    colors = [color(edges[0]-1, layer), *(color(i, layer) for i in edges)]
+    labels = {
+        "priority": categories, "ndvi": ["<0", "0–0.14", "0.15–0.29", "0.30–0.49", "≥0.50"],
+        "lst": ["<28°C", "28–34.9", "35–41.9", "42–48.9", "≥49°C"],
+    }.get(layer, ["0–24", "25–44", "45–59", "60–74", "75–100"])
     chips = "".join(f'<span><i style="background:{c}"></i>{label}</span>' for c, label in zip(colors, labels))
     st.html(f'<div class="legend-scale" aria-label="{names[layer]}">{chips}</div>')
 
@@ -172,7 +204,7 @@ def draw_cells(map_, rows, layer, selected=None):
     for zone, r in rows.iterrows():
         ring = [[r.west,r.south],[r.east,r.south],[r.east,r.north],[r.west,r.north],[r.west,r.south]]
         features.append({"type":"Feature", "geometry":{"type":"Polygon", "coordinates":[ring]},
-                         "properties":{"zone":zone, "value":round(r[layer], 1),
+                         "properties":{"zone":zone, "value":round(r[layer], 2) if pd.notna(r[layer]) else None,
                                        "fill":color(r[layer],layer), "selected":zone==selected}})
     if features:
         folium.GeoJson({"type":"FeatureCollection","features":features}, name=names[layer],
@@ -296,6 +328,10 @@ def advice(row):
 
 def summary(row):
     details = [(names[x], f"{row[x]:.1f}%") for x in ("green","shade","buildings","hard")]
+    if pd.notna(row.ndvi):
+        details.append((names["ndvi"], f"{row.ndvi:.2f}"))
+    if pd.notna(row.lst):
+        details.append((names["lst"], f"{row.lst:.1f}"))
     details.extend([(names["social"], str(int(row.social))),
                     (t("Площадь","Аудан","Area"), f"{row.area:,.0f} m²")])
     lines = "".join(f"<div><dt>{name}</dt><dd>{value}</dd></div>" for name, value in details)
@@ -306,10 +342,10 @@ def summary(row):
 
 
 ranked = frame.sort_values("priority", ascending=False)
-source = "REAL DATA · OSM" if osm else "SYNTHETIC DATA"
+source = "REAL DATA · OSM + SATELLITE" if use_satellite else "SYNTHETIC DATA"
 with st.container(key="map_heading"):
     st.html(f'<section class="scene-head"><h1>{t("Кызылорда","Қызылорда","Kyzylorda")}</h1>'
-            f'<p>{t("Тепловая нагрузка города","Қаланың жылу жүктемесі","Urban heat load")} · {S.weather} °C '
+            f'<p>{t("Тепловая нагрузка города","Қаланың жылу жүктемесі","Urban heat load")} · {weather:g} °C '
             f'{t("сценарий","сценарий","scenario")}</p><span class="data-status">{source} · MODELLED DATA</span></section>')
 
 map_slot = st.container(key="map_workspace")
@@ -346,19 +382,24 @@ with panel:
     elif S.page in (1, 5):
         if S.page == 5:
             with st.expander(t("Веса факторов", "Фактор салмақтары", "Factor weights")):
-                labels = [names["heat"], t("Дефицит тени", "Көлеңке тапшылығы", "Shade deficit"), names["social"]]
-                values = [c.slider(label, 0, 100, S.weights[i], key=f"weight{i}")
-                          for i,(c,label) in enumerate(zip(st.columns(3), labels))]
+                labels = [names["heat"], t("Дефицит тени","Көлеңке тапшылығы","Shade deficit"),
+                          t("Дефицит зелени","Жасыл желек тапшылығы","Vegetation deficit"),
+                          names["buildings"], t("Объекты и остановки","Нысандар мен аялдамалар","Facilities and stops"),
+                          names["walk_m"]]
+                values = [st.slider(label, 0, 100, S.weights[i], key=f"weight{i}")
+                          for i,label in enumerate(labels)]
                 if sum(values) and values != S.weights:
                     S.weights = values
                     st.rerun()
-                st.caption(t("Данные о населении отсутствуют. Социальный балл: 18 за объект, максимум 100.",
-                             "Тұрғындар дерегі жоқ. Әлеуметтік ұпай: нысанға 18, шегі 100.",
-                             "Population data is unavailable. Social score is 18 per facility, capped at 100."))
+                st.caption(t("Данные о населении отсутствуют. Балл доступности учитывает объекты, остановки и длину пешеходной сети.",
+                             "Тұрғындар дерегі жоқ. Нысандар, аялдамалар және жаяу жол ұзындығы бағаланады.",
+                             "Population data is unavailable. Facilities, stops and walkable network length contribute to priority."))
             layer = "priority"
         else:
             options = ["heat","green","buildings","shade","priority"]
-            layer = st.selectbox(t("Слой", "Қабат", "Layer"), options, index=options.index(S.layer),
+            if use_satellite:
+                options += ["ndvi", "lst"]
+            layer = st.selectbox(t("Слой", "Қабат", "Layer"), options, index=options.index(S.layer) if S.layer in options else 0,
                                  format_func=names.get, key="layer_selector")
             S.layer = layer
         levels = {"all":t("Все", "Барлығы", "All"), "high":t("От высокого", "Жоғарыдан", "High or critical"),
@@ -366,7 +407,8 @@ with panel:
         level = st.selectbox(names["priority"], list(levels), index=list(levels).index(S.level),
                              format_func=levels.get, key="level_selector")
         S.level = level
-        lo, hi = st.slider(names[layer], 0, 100, (0,100), key=f"range_{layer}")
+        limits = {"ndvi":(-1.0,1.0),"lst":(-20.0,80.0)}.get(layer,(0,100))
+        lo, hi = st.slider(names[layer], *limits, limits, key=f"range_{layer}")
         priority_cut = {"all":(0,101),"high":(60,101),"critical":(75,101),"medium":(40,60),"low":(0,40)}
         a,b = priority_cut[level]
         rows = ranked[ranked[layer].between(lo, hi) & (ranked.priority>=a) & (ranked.priority<b)]
@@ -375,11 +417,11 @@ with panel:
         summary(row)
         st.caption(advice(row))
         if S.page == 5:
-            components = [row.heat, 100-row.shade, min(100,18*row.social)]
+            components = priority_components(row)
             st.bar_chart(pd.Series(components, index=labels))
         st.button(t("Моделировать участок", "Аймақты модельдеу", "Simulate this zone"),
                   on_click=open_page, args=(3,))
-        st.dataframe(rows[["heat","green","shade","buildings","hard","social","priority"]].rename(columns=names),
+        st.dataframe(rows[["heat","green","shade","buildings","hard","social","stop_count","walk_m","priority","ndvi","lst"]].rename(columns=names),
                      width="stretch")
         download(rows, "qala-zones")
 
@@ -405,12 +447,12 @@ with panel:
                 f'<div style="background:#123B36;color:white;border-radius:50%;text-align:center;width:25px;line-height:25px">{label}</div>')).add_to(m)
         results = None
         if st.button(t("Рассчитать маршруты", "Бағыттарды есептеу", "Calculate routes"), type="primary"):
-            S.route_request = (start, stop, mode, sensitivity, S.size, S.weather, bool(osm))
+            S.route_request = (start, stop, mode, sensitivity, S.size, weather, source_key)
         label_a = t("Кратчайший", "Ең қысқа", "Shortest")
         label_b = t("Прохладный", "Салқын", "Coolest")
-        if S.get("route_request") == (start, stop, mode, sensitivity, S.size, S.weather, bool(osm)):
+        if S.get("route_request") == (start, stop, mode, sensitivity, S.size, weather, source_key):
             try:
-                results = cached_route(frame, graph, start, stop, mode, sensitivity, bool(osm))
+                results = cached_route(frame, graph, start, stop, mode, sensitivity, source_key)
             except nx.NetworkXNoPath:
                 st.warning(t("Между выбранными точками нет связного пути для этого режима.",
                              "Бұл режимде нүктелер арасында жол жоқ.", "No connected path for this travel mode."))
@@ -515,15 +557,53 @@ with panel:
                     f'style="--before:{initial}%;--after:{updated}%;background:{fill}"></div></div>',
                     unsafe_allow_html=True,
                 )
-            comparison(after,cost,water,"qala-before-after")
+            report = comparison(after,cost,water,"qala-before-after")
+            title = t("Отчёт до и после","Дейінгі және кейінгі есеп","Before and after report")
+            quantities = "".join(f"<li>{escape(label)} · {count}</li>"
+                                 for label,count in zip(labels,S.amounts) if count)
+            content = (f'<!doctype html><html><meta charset="utf-8"><title>QalaTwin · {title}</title>'
+                       '<style>body{font:16px/1.5 system-ui;max-width:820px;margin:4rem auto;padding:0 1rem}'
+                       'table{border-collapse:collapse}th,td{padding:.5rem;border-bottom:1px solid #c2d2ce}'
+                       'h1{color:#123b36}</style>'
+                       f'<h1>QalaTwin · {title}</h1><p>{zone.name} · {escape(source)} · {weather:g} °C</p>'
+                       f'<ul>{quantities}</ul>{report.round(2).to_html()}<p>MODELLED DATA</p></html>')
+            st.download_button(f"{title} · HTML",content,"qala-before-after.html","text/html")
             name = st.text_input(t("Название сценария","Сценарий атауы","Scenario name"), max_chars=80, key="scenario_name")
-            if st.button(t("Сохранить сценарий","Сценарийді сақтау","Save scenario"), disabled=not name.strip()):
+            if st.button(t("Сохранить сценарий","Сценарийді сақтау","Save scenario"),
+                         disabled=not name.strip() or len(S.scenarios) >= MAX_SCENARIOS):
                 S.scenarios.append(dict(name=name.strip(), zone=zone.name,
                     date=datetime.now(timezone.utc).isoformat(), amounts=dict(zip(labels,S.amounts)),
-                    before=zone.to_dict(), after=after.to_dict(), cost=float(cost), water=float(water),
+                    before={key:float(zone[key]) for key in METRICS},
+                    after={key:float(after[key]) for key in METRICS},
+                    cost=float(cost), water=float(water),
                     source=source))
                 st.success(t("Сценарий сохранён в этой сессии.", "Сценарий осы сессияда сақталды.",
                              "Scenario saved for this session."))
+            with st.expander(t("Архив сценариев","Сценарийлер мұрағаты","Scenario archive")):
+                uploaded = st.file_uploader(t("Импорт JSON","JSON импорттау","Import JSON"), type=["json"],
+                                            max_upload_size=1, key="scenario_import")
+                if uploaded and st.button(t("Добавить сценарии","Сценарийлерді қосу","Add scenarios")):
+                    try:
+                        extra = read_archive(uploaded.getvalue())
+                        known = {(item["name"],item["zone"],item["date"]) for item in S.scenarios}
+                        additions = []
+                        for item in extra:
+                            identity = (item["name"],item["zone"],item["date"])
+                            if identity not in known:
+                                additions.append(item)
+                                known.add(identity)
+                        if len(S.scenarios) + len(additions) > MAX_SCENARIOS:
+                            raise ValueError("Scenario limit exceeded")
+                    except (ValueError, OverflowError):
+                        st.error(t("Архив некорректен или превышен лимит.", "Мұрағат жарамсыз немесе шектен асады.",
+                                   "The archive is invalid or exceeds the limit."))
+                    else:
+                        S.scenarios.extend(additions)
+                        st.success(t("Сценарии импортированы.", "Сценарийлер импортталды.", "Scenarios imported."))
+                if S.scenarios:
+                    st.download_button(t("Скачать архив JSON","JSON мұрағатын жүктеу","Download JSON archive"),
+                                       json.dumps(S.scenarios,ensure_ascii=False,allow_nan=False),
+                                       "qala-scenarios.json","application/json")
             if S.scenarios:
                 options = list(range(len(S.scenarios)))
                 chosen = st.multiselect(t("Сравнить сценарии","Сценарийлерді салыстыру","Compare scenarios"),
@@ -550,20 +630,51 @@ with panel:
                         "Бүтінсанды модель лимиттер аясында көгалдандыру мен көлеңке әсерін арттырады.",
                         "Integer optimization maximizes a vegetation and shade proxy within both limits."))
             inputs = (zone.name, budget, water_limit, target, tuple(enabled),
-                      tuple(map(tuple, catalog)), S.size, S.weather, bool(osm))
+                      tuple(map(tuple, catalog)), S.size, weather, source_key)
             if st.button(t("Оптимизировать","Оңтайландыру","Optimize"),type="primary"):
                 S.optimization_request = inputs
             if S.get("optimization_request") == inputs:
-                try:
-                    counts,after,cost,water,optimal = optimize(zone,catalog,budget,water_limit,
-                                                            [i in enabled for i in range(len(labels))],model)
-                except ValueError:
-                    st.error(t("Решение недоступно.","Шешім қолжетімсіз.","No solution is available."))
-                else:
+                policies = {
+                    t("Обычное озеленение","Кәдімгі көгалдандыру","Conventional greening"): {0,3},
+                    t("Водосбережение","Суды үнемдеу","Water-efficient greening"): {1,4},
+                    t("Гибрид","Аралас","Hybrid"): {1,2,4},
+                    t("Все объекты","Барлық нысандар","All available objects"): set(range(len(labels))),
+                }
+                variants, allocations = [], {}
+                for label, allowed in policies.items():
+                    try:
+                        counts,after,cost,water,optimal = optimize(zone,catalog,budget,water_limit,
+                            [i in enabled and i in allowed for i in range(len(labels))], model)
+                    except ValueError:
+                        continue
                     after["priority"] = round(float(index_score(after,S.weights)),1)
-                    reduction = zone.heat-after.heat
-                    st.metric(t("Снижение индекса","Индекстің төмендеуі","Index reduction"), f"{reduction:g}")
-                    if reduction < target:
+                    cooling = float(zone.heat-after.heat)
+                    shade_area = float(counts @ catalog[:,3])
+                    proxy = float(counts @ (.81*catalog[:,2]+.55*catalog[:,3]))
+                    allocations[label] = (counts,after,cost,water,optimal)
+                    variants.append(dict(strategy=label,cost=cost,water=water,shade_area=shade_area,
+                                         cooling=cooling,cooling_per_million=cooling*1e6/cost if cost else None,
+                                         proxy=proxy))
+                if variants:
+                    strategy = t("Вариант","Нұсқа","Strategy")
+                    area_label = t("Добавленная тень, м²","Қосымша көлеңке, м²","Added shade, m²")
+                    cooling_label = t("Снижение индекса","Индекстің төмендеуі","Index reduction")
+                    value_label = t("Снижение / млн ₸","Төмендеу / млн ₸","Reduction per M₸")
+                    report = pd.DataFrame(variants).set_index("strategy")
+                    best = report.sort_values(["proxy","cooling","water"],ascending=[False,False,True]).index[0]
+                    st.markdown(f'**{t("Рекомендация","Ұсыныс","Recommended")}** · {best}')
+                    visible = report.drop(columns="proxy").rename(columns={**names,"shade_area":area_label,
+                                                                          "cooling":cooling_label,
+                                                                          "cooling_per_million":value_label})
+                    st.dataframe(visible.rename_axis(strategy).round(2), width="stretch")
+                    download(visible.round(3),"qala-optimization-variants")
+                    chosen = st.selectbox(strategy, list(allocations), index=list(allocations).index(best),
+                                          key="optimization_variant")
+                    counts,after,cost,water,optimal = allocations[chosen]
+                    st.metric(cooling_label, f"{zone.heat-after.heat:g}")
+                    st.caption(f'{t("Остаток бюджета","Бюджет қалдығы","Budget remaining")} · {budget-cost:,.0f} ₸   |   '
+                               f'{t("Остаток воды","Су лимитінің қалдығы","Water remaining")} · {water_limit-water:,.1f} L/day')
+                    if zone.heat-after.heat < target:
                         st.warning(t("Расчётное снижение ниже заданной цели.", "Есептік төмендеу мақсаттан аз.",
                                      "Predicted reduction falls below the target."))
                     if not optimal:
@@ -572,9 +683,11 @@ with panel:
                     quantity = t("Количество","Саны","Quantity")
                     report = pd.DataFrame({quantity:counts,names["cost"]:counts*catalog[:,0],
                                            names["water"]:counts*catalog[:,1]},index=labels)
-                    st.dataframe(report, width="stretch")
+                    st.dataframe(report,width="stretch")
                     download(report,"qala-interventions")
                     comparison(after,cost,water,"qala-optimization")
+                else:
+                    st.error(t("Решение недоступно.","Шешім қолжетімсіз.","No solution is available."))
 
     else:
         st.subheader("Random Forest Regressor")
@@ -583,10 +696,38 @@ with panel:
                    "The model was trained on a synthetic dataset of 4,200 rows. Metrics use a held-out 25% test split."))
         for col,(name,value) in zip(st.columns(3),metrics.items()):
             col.metric(name,f"{value:.3f}")
-        st.warning(t("Для оценки реального микроклимата нужны независимые полевые измерения. "
-                     "Спутниковые продукты Sentinel-2 и Landsat и фактическая метеорология в этой версии отсутствуют.",
-                     "Нақты микроклиматты бағалау үшін тәуелсіз далалық өлшеулер қажет. Бұл нұсқада Sentinel-2, Landsat және нақты метеодеректер жоқ.",
-                     "Real-world performance requires independent field measurements. Sentinel-2, Landsat and observed weather are unavailable in this version."))
+        st.warning(t("Метрики ML относятся к синтетическому тесту. Калибровка теплового индекса требует измерений в нескольких участках города.",
+                     "ML көрсеткіштері синтетикалық тестке қатысты. Жылу индексін калибрлеу үшін қаланың бірнеше аймағынан өлшемдер қажет.",
+                     "ML metrics use a synthetic test. Calibrating the heat index requires measurements across multiple city zones."))
+        with st.expander(t("Источники и геоданные","Дереккөздер және геодеректер","Sources and geodata")):
+            for title, item in [("Sentinel-2 · NDVI", archive["sentinel"]), ("Landsat 9 · LST", archive["landsat"])]:
+                st.write(f'{title} · {item["date"][:10]} · {item["resolution"]} m')
+                st.caption(f'{item["id"]} · ☁ {item["cloud"]:.2f}%')
+            st.caption(t("LST — температура поверхности в момент съёмки. Для Landsat тепловое разрешение 100 м, сетка продукта 30 м.",
+                         "LST — түсірілім кезіндегі беткі температура. Landsat: 100 м жылулық ажыратымдылық, өнім торы 30 м.",
+                         "LST is surface temperature at overpass. Landsat thermal resolution is 100 m, on a 30 m product grid."))
+            samples = frame[["heat","lst"]].dropna()
+            if len(samples) > 2:
+                rho = samples.corr(method="spearman").iloc[0,1]
+                st.metric(t("Ранговая связь индекса с LST","Индекс пен LST рангтік байланысы",
+                            "Heat index–LST rank association"), f"ρ = {rho:.2f}", help=t(
+                            "Сопоставление двух разных величин по ячейкам, без калибровки по LST.",
+                            "Екі бөлек шаманы ұяшықтар бойынша салыстыру, LST арқылы калибрлеу жоқ.",
+                            "Compares distinct quantities across cells; LST was not used for calibration."))
+            st.write("ERA5 · Open-Meteo · " + archive["weather"]["time"])
+            w = archive["weather"]
+            st.dataframe(pd.Series({
+                t("Воздух, °C","Ауа, °C","Air, °C"):w["temperature_2m"],
+                t("Влажность, %","Ылғалдылық, %","Humidity, %"):w["relative_humidity_2m"],
+                t("Ветер, км/ч","Жел, км/сағ","Wind, km/h"):w["wind_speed_10m"],
+                t("Солнечная радиация, Вт/м²","Күн радиациясы, Вт/м²","Solar radiation, W/m²"):w["shortwave_radiation"],
+            }),width="stretch")
+            if archive["station"]:
+                st.write("UAOO · " + archive["station"]["time"])
+                st.write(f'{archive["station"]["air_c"]:.1f} °C · {archive["station"]["wind_ms"]:.1f} m/s')
+                st.caption(t("Фактическое измерение NOAA на станции аэропорта за пределами сетки.",
+                             "NOAA-ның тордан тыс әуежай станциясындағы нақты өлшемі.",
+                             "NOAA field observation at the airport station outside the analytical grid."))
         chart = pd.DataFrame({"feature":[names[k] for k in FEATURES],"weight":model.feature_importances_}).sort_values("weight")
         st.bar_chart(chart, x="feature", y="weight", horizontal=True, color="#087F6D",
                      x_label=t("Важность","Маңыздылық","Importance"), y_label="")

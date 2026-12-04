@@ -1,0 +1,9 @@
+{
+  "time": "2025-07-22T07:00:00Z",
+  "station": "38062099999 · UAOO",
+  "air_c": 37.0,
+  "wind_ms": 13.0,
+  "lat": 44.70631,
+  "lon": 65.59071,
+  "source": "https://www.ncei.noaa.gov/access/services/data/v1?dataset=global-hourly&stations=38062099999&startDate=2025-07-22&endDate=2025-07-23&format=csv"
+}

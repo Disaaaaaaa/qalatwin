@@ -8,13 +8,16 @@ import pandas as pd
 import requests
 from scipy.optimize import Bounds, LinearConstraint, milp
 from shapely.geometry import Polygon, box
+from observations import aggregate
 from shapely.ops import unary_union
+from shapely.strtree import STRtree
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, root_mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split
 
 BOUNDS = (44.815, 65.470, 44.875, 65.560)
 CENTER = (44.845, 65.515)
+PRIORITY_WEIGHTS = [40, 18, 10, 8, 17, 7]
 FEATURES = ["green", "buildings", "hard", "shade", "weather"]
 CATALOG = np.array([
     [28000, 20, 18, 22, 100],
@@ -44,7 +47,7 @@ def train():
 
 
 def model_bundle():
-    artifact = Path(__file__).with_name("heat_model.joblib")
+    artifact = Path(__file__).with_name("data") / "heat-model.joblib"
     return joblib.load(artifact) if artifact.is_file() else train()
 
 
@@ -66,12 +69,17 @@ def fetch_osm():
     return payload["elements"]
 
 
-def index_score(frame, weights=(.40, .25, .20)):
-    return np.average([frame.heat, 100-frame.shade, np.minimum(100, 18*frame.social)],
-                      weights=weights, axis=0)
+def priority_components(frame):
+    return [frame.heat, 100-frame.shade, 100-frame.green, frame.buildings,
+            np.minimum(100, 18*frame.social + 12*frame.stop_count),
+            np.minimum(100, frame.walk_m/18)]
 
 
-def city(size, weather, model, osm=None):
+def index_score(frame, weights=PRIORITY_WEIGHTS):
+    return np.average(priority_components(frame), weights=weights, axis=0)
+
+
+def city(size, weather, model, osm=None, satellite=None):
     s, w, n, e = BOUNDS
     xs = np.linspace(w, e, size+1)
     ys = np.linspace(s, n, size+1)
@@ -116,7 +124,24 @@ def city(size, weather, model, osm=None):
             points.append(point)
         if highway == "bus_stop" or tags.get("public_transport") == "platform":
             stops.append(point)
-    green_union, building_union = map(unary_union, (vegetation, buildings))
+    green_index, building_index = STRtree(vegetation), STRtree(buildings)
+
+    def fraction(shape, database, index):
+        candidates = index.query(shape, predicate="intersects")
+        clipped = (database[i].intersection(shape) for i in candidates)
+        return min(100, 100*unary_union(list(clipped)).area/shape.area)
+
+    satellite_cells = aggregate(satellite, size) if satellite is not None else None
+    walk_lengths = np.zeros((size, size))
+    if osm:
+        for a, b, attributes in graph.edges(data=True):
+            if attributes["walk"]:
+                start, end = graph.nodes[a]["pos"], graph.nodes[b]["pos"]
+                lat, lon = (np.asarray(start) + np.asarray(end)) / 2
+                i = int(np.searchsorted(ys, lat, side="right")) - 1
+                j = int(np.searchsorted(xs, lon, side="right")) - 1
+                if 0 <= i < size and 0 <= j < size:
+                    walk_lengths[i, j] += distance(start, end)
     rows = []
     rng = np.random.default_rng(49)
     for i in range(size):
@@ -125,18 +150,26 @@ def city(size, weather, model, osm=None):
             river = abs(j/size - (.17 + .43*i/size))
             if osm:
                 shape = box(west, south, east, north)
-                green = 100*green_union.intersection(shape).area/shape.area
-                built = 100*building_union.intersection(shape).area/shape.area
+                green = fraction(shape, vegetation, green_index)
+                built = fraction(shape, buildings, building_index)
                 social = sum(south <= lat < north and west <= lon < east for lat, lon in points)
             else:
                 green = np.clip(14 + 42*np.exp(-river*15) + rng.normal(0, 9), 3, 74)
                 built = np.clip(55 - green*.65 + rng.normal(0, 11), 4, 65)
                 social = rng.poisson(2)
+            measurements = (satellite_cells[i*size+j] if satellite_cells is not None else
+                            dict(ndvi=np.nan, lst=np.nan, vegetation=np.nan, ndvi_valid=0, lst_valid=0))
+            if measurements["ndvi_valid"] >= .5:
+                green = measurements["vegetation"]
+            stop_count = sum(south <= lat < north and west <= lon < east for lat, lon in stops)
+            walk_m = walk_lengths[i,j] if osm else 2*(distance((south,west),(south,east))
+                                                       +distance((south,west),(north,west)))
             shade = min(95, 2 + .58*green + .16*built)
             hard = min(100, (100-green)*.43 + .48*built)
             rows.append(dict(zone=f"QT-{i+1:02d}{j+1:02d}", south=south, west=west, north=north,
                              east=east, lat=(south+north)/2, lon=(west+east)/2, area=round(area),
-                             green=green, buildings=built, hard=hard, shade=shade, social=social, weather=weather))
+                             green=green, buildings=built, hard=hard, shade=shade, social=social, weather=weather,
+                             stop_count=stop_count, walk_m=walk_m, **measurements))
     frame = pd.DataFrame(rows).set_index("zone")
     frame["heat"] = model.predict(frame[FEATURES]).round().astype(int)
     frame["priority"] = index_score(frame).round(1)
@@ -229,5 +262,5 @@ def optimize(zone, catalog, budget, water, enabled, model):
 
 if __name__ == "__main__":
     bundle = train()
-    joblib.dump(bundle, Path(__file__).with_name("heat_model.joblib"), compress=3)
+    joblib.dump(bundle, Path(__file__).with_name("data") / "heat-model.joblib", compress=3)
     print(bundle[1])
