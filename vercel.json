@@ -5,7 +5,7 @@
   "functions": {
     "api/server.py": {
       "maxDuration": 300,
-      "includeFiles": "{app.py,engine.py,city_view.py,data/**,.streamlit/config.toml}"
+      "includeFiles": "{app.py,engine.py,city_view.py,workspace.css,data/**,.streamlit/config.toml}"
     }
   },
   "rewrites": [
