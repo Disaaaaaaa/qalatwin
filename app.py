@@ -10,6 +10,8 @@ import requests
 import streamlit as st
 from streamlit_folium import st_folium
 
+from city_view import climate_scene
+
 from engine import (BOUNDS, CATALOG, CENTER, FEATURES, city, fetch_osm, index_score,
                     model_bundle, nearest_zone, optimize, route, simulate)
 
@@ -23,11 +25,13 @@ st.markdown("""
 [data-testid="stSidebar"] button p {color:#123B36}
 [data-testid="stSidebar"] button[kind="primary"] p {color:white}
 [data-testid="stMetric"] {background:white;border:1px solid #dce9e4;border-radius:12px;padding:1rem}
-.hero {background:#123B36;color:#D1F3E9;border-radius:16px;padding:clamp(20px,4vw,44px);margin-bottom:1rem}
-.hero h1 {color:#fff;font-size:clamp(26px,4vw,49px);line-height:1.05;padding:8px 0}
+.hero {background:radial-gradient(ellipse at right top,#24655a,transparent 67%),#102e2b;color:#D1F3E9;border-radius:18px;padding:clamp(16px,2vw,24px);margin-bottom:.4rem}
+.hero h1 {color:#fff;font-size:clamp(26px,3.5vw,47px);line-height:1.05;padding:8px 0}
 .hero p {font-size:1rem;margin:10px 0 0;max-width:720px}
 .hero small {font-size:.8rem;font-weight:700;letter-spacing:.1em}
 div[data-testid="stIFrame"] iframe {border-radius:12px}
+[data-testid="stDeckGlJsonChart"] {background:#122627;border-radius:16px;overflow:hidden}
+[data-testid="stMetric"] {padding:.75rem .9rem}
 </style>
 """, unsafe_allow_html=True)
 
@@ -212,7 +216,7 @@ def osm_layers(map_):
                                                 "fillOpacity":.45}).add_to(map_)
 
 
-def map_view(rows, layer, key, height=460):
+def flat_map_view(rows, layer, key, height=460):
     m = base_map()
     draw_cells(m, rows, layer, S.zone)
     osm_layers(m)
@@ -228,6 +232,34 @@ def map_view(rows, layer, key, height=460):
     if clicked and not rows.empty and S.get(f"click_{key}") != clicked:
         S[f"click_{key}"] = clicked
         S.zone = nearest_zone(rows, clicked["lat"], clicked["lng"])
+
+
+def map_view(rows, layer, key, height=530):
+    cols = st.columns([1,1,1,1])
+    with cols[0]:
+        mode = st.radio(t("Вид","Көрініс","View"), ["3D","2D"], horizontal=True,
+                        label_visibility="collapsed", key=f"view_{key}")
+    if mode == "2D":
+        flat_map_view(rows, layer, key, height)
+        return
+    buildings = cols[1].toggle(t("Здания","Ғимараттар","Buildings"), value=True, key=f"buildings_{key}")
+    streets = cols[2].toggle(t("Дороги","Жолдар","Streets"), value=True, key=f"streets_{key}")
+    heat = cols[3].toggle(t("Слой анализа","Талдау қабаты","Analysis layer"), value=True, key=f"grid_{key}")
+    scene = climate_scene(rows, layer, color, S.zone, buildings, heat, streets)
+    chart = st.pydeck_chart(scene, height=height, on_select="rerun", key=f"webgl_{key}")
+    selected = chart.selection.objects.get("zones", [])
+    if selected:
+        zone = selected[0]["zone"]
+        event_key = f"last_selection_{key}"
+        if zone in rows.index and S.get(event_key) != zone:
+            S[event_key] = zone
+            S.zone = zone
+    st.caption(t("Перетащите карту для перемещения, правой кнопкой — для наклона и поворота. "
+                 "Контуры © OpenStreetMap contributors, высоты частично оценочные.",
+                 "Картаны жылжыту үшін сүйреңіз, бұру мен еңкейту үшін оң батырманы қолданыңыз. "
+                 "Контурлар © OpenStreetMap contributors, биіктіктер ішінара бағаланған.",
+                 "Drag to pan; right-drag to tilt and rotate. Footprints © OpenStreetMap contributors; "
+                 "some building heights are estimated."))
 
 
 def pick_zone():
@@ -280,21 +312,24 @@ if S.page == 0:
               t("Высокий приоритет", "Жоғары басымдық", "High priority zones")]
     values = [len(frame), f"{frame.heat.mean():.1f}", f"{frame.green.mean():.1f}%",
               f"{frame.shade.mean():.1f}%", int((frame.priority>=60).sum())]
+    left, right = st.columns([3.4, 1.18])
+    with left:
+        st.subheader(t("3D-карта Кызылорды","Қызылорданың 3D картасы","Kyzylorda in 3D"))
+        legend("heat")
+        map_view(frame, "heat", "dashboard", 535)
+    with right:
+        st.subheader(t("Выбранный участок","Таңдалған аймақ","Selected zone"))
+        summary(frame.loc[S.zone])
+        st.caption(advice(frame.loc[S.zone]))
+        st.button(t("Моделировать участок", "Аймақты модельдеу", "Simulate this zone"),
+                  on_click=open_page, args=(3,), width="stretch")
+        st.subheader(t("5 приоритетных зон", "Басым 5 аймақ", "Top 5 priority zones"))
+        st.dataframe(ranked[["heat","priority"]].head().rename(columns=names), width="stretch")
     for i, col in enumerate(st.columns(5)):
         col.metric(labels[i], values[i])
         col.button(t("Открыть", "Ашу", "Explore"), key=f"metric{i}", width="stretch",
                    on_click=open_page, args=(5 if i==4 else 1,
                        ["heat","heat","green","shade","priority"][i], "high" if i==4 else "all"))
-    left, right = st.columns([3, 1.25])
-    with left:
-        st.subheader(t("Карта Кызылорды", "Қызылорда картасы", "Kyzylorda map"))
-        legend("heat")
-        map_view(frame, "heat", "dashboard")
-    with right:
-        st.subheader(t("5 приоритетных зон", "Басым 5 аймақ", "Top 5 priority zones"))
-        st.dataframe(ranked[["heat","priority"]].head().rename(columns=names), width="stretch")
-        summary(frame.loc[S.zone])
-        st.caption(advice(frame.loc[S.zone]))
     c1, c2 = st.columns(2)
     c1.metric(names["weather"], f"{S.weather} °C")
     with c2:
@@ -395,6 +430,14 @@ elif S.page == 2:
             st.rerun()
         st.warning(t("Выберите точку внутри сетки.", "Тор ішіндегі нүктені таңдаңыз.", "Choose a point inside the grid."))
     if results:
+        with st.expander(t("Маршруты в 3D", "3D бағыттар", "Routes in 3D")):
+            view_routes = [
+                {"path":[[pa[1],pa[0],9+i*2],[pb[1],pb[0],9+i*2]],
+                 "color":stroke,"width":width}
+                for i,(result,stroke,width) in enumerate(zip(results,[[255,153,66],[53,241,170]],[6,4]))
+                for pa,pb,_ in result["segments"]]
+            scene = climate_scene(frame, "heat", color, None, routes=view_routes)
+            st.pydeck_chart(scene, key="route3d", height=460)
         fields = ["km","minutes","heat","shade","exposure"]
         table = pd.DataFrame({label_a:{names[k]:results[0][k] for k in fields},
                               label_b:{names[k]:results[1][k] for k in fields}})
@@ -462,10 +505,9 @@ elif S.page in (3,4):
         for col, row, label in zip(st.columns(2), [zone,after], [before_label,after_label]):
             with col:
                 st.subheader(label)
-                m = base_map((row.lat,row.lon),15)
-                draw_cells(m, frame.assign(heat=frame.heat.where(frame.index!=row.name,row.heat)), "heat", row.name)
-                st_folium(m, key=f"sim_{label}", height=320, use_container_width=True,
-                          returned_objects=[])
+                map_rows = frame.assign(heat=frame.heat.where(frame.index!=row.name,row.heat))
+                scene = climate_scene(map_rows, "heat", color, row.name, focus=(row.lat,row.lon))
+                st.pydeck_chart(scene, key=f"sim_{label}", height=330)
         # Animate modelled values between the two states.
         fields = ["heat","shade","green"]
         bar = lambda f: go.Bar(x=[names[k] for k in fields], y=[zone[k]+f*(after[k]-zone[k]) for k in fields],
