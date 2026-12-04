@@ -169,3 +169,7 @@
   .scene-head p {font-size:.73rem}
   .data-status {white-space:normal}
 }
+@media (max-width:760px) {
+  .st-key-city_strip > [data-testid="stElementContainer"] {width:max-content !important}
+  .st-key-map_heading {max-width:calc(100vw - 10rem)}
+}
