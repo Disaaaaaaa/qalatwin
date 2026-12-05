@@ -1,23 +1,18 @@
 """WebGL layers for the Kyzylorda climate twin."""
 
-import gzip
-import json
-from functools import lru_cache
-from pathlib import Path
-
-import pydeck as pdk
+import os
 from math import isfinite
 
+import pydeck as pdk
+
 from engine import CENTER
+from map_geometry import context, geometry_version
 
 
-@lru_cache(maxsize=1)
-def context():
-    path = Path(__file__).with_name("data") / "kyzylorda-context.json.gz"
-    if not path.exists():
-        return {"buildings": [], "streets": [], "parks": [], "water": [], "rivers": []}
-    with gzip.open(path, "rt", encoding="utf-8") as source:
-        return json.load(source)
+def geography_layer(name):
+    if os.getenv("QALATWIN_REMOTE_GEOMETRY") == "1":
+        return f"/map-data/{geometry_version()}/{name}.json"
+    return context()[name]
 
 
 def climate_scene(rows, layer, color, selected, show_buildings=True, show_heat=True,
@@ -33,9 +28,8 @@ def climate_scene(rows, layer, color, selected, show_buildings=True, show_heat=T
                          "outline": [225,255,244,235] if identifier == selected else [224,241,232,125],
                          "border": 2.4 if identifier == selected else 1})
 
-    geography = context()
     layers = [
-        pdk.Layer("PolygonLayer", geography["parks"], id="parks", get_polygon="polygon",
+        pdk.Layer("PolygonLayer", geography_layer("parks"), id="parks", get_polygon="polygon",
                   get_fill_color=[24, 116, 92, 110], stroked=False),
     ]
     if show_heat:
@@ -45,17 +39,17 @@ def climate_scene(rows, layer, color, selected, show_buildings=True, show_heat=T
                                 pickable=True, auto_highlight=True,
                                 highlight_color=[224,255,237,130]))
     layers.extend([
-        pdk.Layer("PathLayer", geography.get("rivers", []), id="river-centerline", get_path="path",
+        pdk.Layer("PathLayer", geography_layer("rivers"), id="river-centerline", get_path="path",
                   get_color=[32,100,121,190], get_width=5.2, width_units="'pixels'", joint_rounded=True),
-        pdk.Layer("PolygonLayer", geography.get("water", []), id="water", get_polygon="polygon",
+        pdk.Layer("PolygonLayer", geography_layer("water"), id="water", get_polygon="polygon",
                   get_fill_color=[25,76,97,240], stroked=False),
     ])
     if show_streets:
-        layers.append(pdk.Layer("PathLayer", geography["streets"], id="streets", get_path="path",
+        layers.append(pdk.Layer("PathLayer", geography_layer("streets"), id="streets", get_path="path",
                                 get_color=[140,176,177,136], get_width=1.1,
                                 width_units="'pixels'", width_min_pixels=.7))
     if show_buildings:
-        layers.append(pdk.Layer("PolygonLayer", geography["buildings"], id="buildings",
+        layers.append(pdk.Layer("PolygonLayer", geography_layer("buildings"), id="buildings",
                                 get_polygon="polygon", get_elevation="height", elevation_scale=2.8,
                                 get_fill_color=[156,198,191,245], extruded=True, stroked=False,
                                 material={"ambient":.45,"diffuse":.65,"shininess":22,"specularColor":[65,80,80]}))

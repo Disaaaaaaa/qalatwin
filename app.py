@@ -113,7 +113,7 @@ def current_archive():
     return refreshed_observations() if enabled() else observations()
 
 
-@st.cache_data(max_entries=16, show_spinner=False)
+@st.cache_resource(max_entries=8, show_spinner=False)
 def dataset(size, weather, source_key, snapshot_id, _osm, _model, _archive):
     return city(size, weather, _model, _osm, _archive if _osm is not None else None)
 
@@ -139,7 +139,7 @@ use_satellite = osm is not None
 weather = archive["weather"]["temperature_2m"] if use_satellite and S.weather_mode == "archive" else S.weather
 snapshot_id = archive["landsat"]["id"] if use_satellite else None
 frame, graph, social, stops = dataset(S.size, weather, source_key, snapshot_id, osm, model, archive)
-frame["priority"] = index_score(frame, S.weights).round(1)
+frame = frame.assign(priority=index_score(frame, S.weights).round(1))
 if S.zone not in frame.index:
     S.zone = frame.heat.idxmax()
 
