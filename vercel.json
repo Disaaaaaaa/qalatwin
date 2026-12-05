@@ -5,10 +5,22 @@
   "functions": {
     "api/server.py": {
       "maxDuration": 300,
-      "includeFiles": "{app.py,engine.py,observations.py,scenario_io.py,city_view.py,workspace.css,data/**,.streamlit/config.toml}"
+      "includeFiles": "{app.py,engine.py,observations.py,scenario_io.py,cloud_archive.py,field_validation.py,city_view.py,workspace.css,data/**,.streamlit/config.toml}"
+    },
+    "api/refresh.mjs": {
+      "maxDuration": 240
     }
   },
   "rewrites": [
-    { "source": "/(.*)", "destination": "/api/server" }
+    {
+      "source": "/((?!api/refresh$).*)",
+      "destination": "/api/server"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/refresh",
+      "schedule": "0 9 * * *"
+    }
   ]
 }

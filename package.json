@@ -1,0 +1,10 @@
+{
+  "name": "qalatwin-observation-refresh",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@vercel/blob": "^2.3.0",
+    "geotiff": "^2.1.4-beta.1",
+    "proj4": "^2.19.10"
+  }
+}

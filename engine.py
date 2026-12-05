@@ -216,7 +216,37 @@ def route(frame, graph, start, stop, mode, sensitivity):
             paths.add_edge(b, a, **data)
     if not paths:
         raise nx.NetworkXNoPath
-    a, b = [min(paths, key=lambda k: distance(p, graph.nodes[k]["pos"])) for p in (start, stop)]
+    if distance(start, stop) < 10:
+        raise nx.NetworkXNoPath("Route endpoints are too close")
+
+    # Prefer the nearby connected street network over isolated OSM stubs.
+    def nearby(point, direction):
+        degrees = paths.out_degree if direction == "out" else paths.in_degree
+        options = sorted((distance(point, graph.nodes[node]["pos"]), str(node), node)
+                         for node in paths if degrees(node))
+        if not options or options[0][0] > 300:
+            raise nx.NetworkXNoPath("No accessible street within 300 m")
+        limit = min(300, max(65, options[0][0]+115))
+        return [(node, offset) for offset, _, node in options[:14] if offset <= limit]
+
+    entries, exits = nearby(start,"out"), nearby(stop,"in")
+    entry_offsets, exit_offsets = dict(entries), dict(exits)
+    begin, end = object(), object()
+    for node, offset in entries:
+        paths.add_edge(begin,node, length=12*offset)
+    for node, offset in exits:
+        paths.add_edge(node,end, length=12*offset)
+    joined = nx.shortest_path(paths, begin, end, weight="length")
+    a,b = joined[1],joined[-2]
+    paths.remove_nodes_from([begin, end])
+    if a == b:
+        alternatives = [
+            (entry_offsets[x]+exit_offsets[y]+distance(graph.nodes[x]["pos"],graph.nodes[y]["pos"]),x,y)
+            for x in entry_offsets for y in exit_offsets if x != y and paths.has_edge(x,y)
+        ]
+        if not alternatives:
+            raise nx.NetworkXNoPath("Both points resolve to the same street node")
+        _,a,b = min(alternatives,key=lambda item:item[0])
     result = []
     for weight in ("length", "cost"):
         path = nx.shortest_path(paths, a, b, weight=weight)
@@ -228,7 +258,9 @@ def route(frame, graph, start, stop, mode, sensitivity):
                                      for x,y,data in zip(path,path[1:],edges)],
                            km=length/1000, minutes=length/(4800 if mode == "walk" else 15000)*60,
                            heat=heat/length if length else 0, shade=shade/length if length else 0,
-                           exposure=heat/100000))
+                           exposure=heat/100000,
+                           anchors=(graph.nodes[a]["pos"],graph.nodes[b]["pos"]),
+                           offsets=(entry_offsets[a],exit_offsets[b])))
     return result
 
 

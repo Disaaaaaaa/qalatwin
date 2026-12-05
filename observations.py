@@ -6,19 +6,38 @@ from pathlib import Path
 
 import numpy as np
 
+from vercel.blob import BlobError, sync
+
 DIRECTORY = Path(__file__).with_name("data")
 
 
-@lru_cache(maxsize=1)
-def observations():
-    with gzip.open(DIRECTORY / "observations.json.gz", "rt", encoding="utf-8") as file:
-        data = json.load(file)
+def decode(data):
     for measurement in ("ndvi", "lst"):
         # Raster rows start at the north. Analytical rows start at the south.
         data[measurement] = np.array(data[measurement], dtype=float)[::-1]
     station = DIRECTORY / "station.json"
     data["station"] = json.loads(station.read_text()) if station.is_file() else None
     return data
+
+
+@lru_cache(maxsize=1)
+def observations():
+    with gzip.open(DIRECTORY / "observations.json.gz", "rt", encoding="utf-8") as file:
+        return decode(json.load(file))
+
+
+def refreshed_observations():
+    fallback = observations()
+    try:
+        record = sync.get_blob("observations/latest.json.gz", access="private")
+        if len(record.body) > 1_000_000:
+            return fallback
+        data = decode(json.loads(gzip.decompress(record.body)))
+        if data["landsat"]["date"] >= fallback["landsat"]["date"]:
+            return data
+    except (BlobError, OSError, ValueError, KeyError):
+        pass
+    return fallback
 
 
 @lru_cache(maxsize=1)

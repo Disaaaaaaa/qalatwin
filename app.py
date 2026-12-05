@@ -12,8 +12,11 @@ import streamlit as st
 from streamlit_folium import st_folium
 
 from city_view import climate_scene
-from observations import observations, osm_snapshot
+from observations import observations, osm_snapshot, refreshed_observations
 from scenario_io import MAX_SCENARIOS, METRICS, read_archive
+from cloud_archive import enabled, restore_scenarios, store_scenarios
+from field_validation import COLUMNS, validate_measurements
+from vercel.blob import BlobError
 
 from engine import (BOUNDS, CATALOG, CENTER, FEATURES, PRIORITY_WEIGHTS, city, fetch_osm, index_score,
                     priority_components,
@@ -46,7 +49,7 @@ for key, value in dict(page=0, zone=None, layer="heat", level="all", scenarios=[
     st.session_state.setdefault(key, value)
 S = st.session_state
 
-for widget_key in ("route_endpoint", "route_mode", "route_view", "scenario_name", "scenario_state"):
+for widget_key in ("route_endpoint", "route_mode", "route_view", "scenario_state", "archive_panel"):
     if widget_key in S:
         S[widget_key] = S[widget_key]
 
@@ -105,9 +108,14 @@ def get_osm():
     return datetime.now(timezone.utc).isoformat(), fetch_osm()
 
 
+@st.cache_resource(ttl=1200, show_spinner=False)
+def current_archive():
+    return refreshed_observations() if enabled() else observations()
+
+
 @st.cache_data(max_entries=16, show_spinner=False)
-def dataset(size, weather, source_key, _osm, _model):
-    return city(size, weather, _model, _osm, observations() if _osm is not None else None)
+def dataset(size, weather, source_key, snapshot_id, _osm, _model, _archive):
+    return city(size, weather, _model, _osm, _archive if _osm is not None else None)
 
 
 @st.cache_data(max_entries=24, show_spinner=False)
@@ -116,7 +124,7 @@ def cached_route(frame, _graph, start, stop, mode, sensitivity, source_key="demo
 
 
 model, metrics = get_model()
-archive = observations()
+archive = current_archive()
 osm = None if S.source_mode == "demo" else osm_snapshot()
 source_key = "snapshot" if osm else "demo"
 if S.source_mode == "live":
@@ -129,7 +137,8 @@ if S.source_mode == "live":
                    "Overpass is unavailable. The fallback dataset is active."), icon="⚠️")
 use_satellite = osm is not None
 weather = archive["weather"]["temperature_2m"] if use_satellite and S.weather_mode == "archive" else S.weather
-frame, graph, social, stops = dataset(S.size, weather, source_key, osm, model)
+snapshot_id = archive["landsat"]["id"] if use_satellite else None
+frame, graph, social, stops = dataset(S.size, weather, source_key, snapshot_id, osm, model, archive)
 frame["priority"] = index_score(frame, S.weights).round(1)
 if S.zone not in frame.index:
     S.zone = frame.heat.idxmax()
@@ -426,15 +435,18 @@ with panel:
         download(rows, "qala-zones")
 
     elif S.page == 2:
-        caption = t("Выберите точку A или B и нажмите на карту.", "A не B нүктесін таңдап, картаны басыңыз.",
-                    "Select endpoint A or B, then click the map.")
+        caption = t("На карте 2D нажмите на место старта, затем на место финиша. Точки A и B можно изменить отдельно.",
+                    "2D картадан бастау және аяқтау орнын ретімен таңдаңыз. A және B нүктелерін бөлек өзгерте аласыз.",
+                    "In 2D, click the start and then the destination. You can also edit A or B individually.")
         st.caption(caption)
-        a,b,c = st.columns(3)
+        if "route_next" in S:
+            S.route_endpoint = S.pop("route_next")
+        a,b = st.columns(2)
         endpoint = a.radio(t("Точка", "Нүкте", "Endpoint"), ["A","B"], horizontal=True, key="route_endpoint")
         mode = b.radio(t("Передвижение", "Қозғалыс", "Travel mode"), ["walk","bike"],
                        format_func=lambda v: t("Пешком","Жаяу","Walking") if v=="walk" else t("Велосипед","Велосипед","Cycling"),
                        horizontal=True, key="route_mode")
-        sensitivity = persistent(c.slider, "route_sensitivity",
+        sensitivity = persistent(st.slider, "route_sensitivity",
             label=t("Чувствительность к жаре","Жылуға сезімталдық","Heat sensitivity"),
             min_value=0.0, max_value=8.0)
         s,w,n,e = BOUNDS
@@ -442,22 +454,28 @@ with panel:
         stop = S.endpoints.get("B",(n-.007,e-.012))
         m = base_map()
         draw_cells(m, frame, "heat")
-        for label, point in [("A",start),("B",stop)]:
+        st.caption(f"A   {start[0]:.5f}, {start[1]:.5f}     |     B   {stop[0]:.5f}, {stop[1]:.5f}")
+        for label, point, pin in [("A",start,"#086758"),("B",stop,"#a44331")]:
             folium.Marker(point, tooltip=label, icon=folium.DivIcon(html=
-                f'<div style="background:#123B36;color:white;border-radius:50%;text-align:center;width:25px;line-height:25px">{label}</div>')).add_to(m)
+                f'<div style="background:{pin};color:white;border:2px solid white;border-radius:50%;text-align:center;width:27px;line-height:24px;font-weight:bold">{label}</div>')).add_to(m)
         results = None
         if st.button(t("Рассчитать маршруты", "Бағыттарды есептеу", "Calculate routes"), type="primary"):
-            S.route_request = (start, stop, mode, sensitivity, S.size, weather, source_key)
+            S.route_active = True
         label_a = t("Кратчайший", "Ең қысқа", "Shortest")
         label_b = t("Прохладный", "Салқын", "Coolest")
-        if S.get("route_request") == (start, stop, mode, sensitivity, S.size, weather, source_key):
+        if S.get("route_active") or len(S.endpoints) == 2:
             try:
                 results = cached_route(frame, graph, start, stop, mode, sensitivity, source_key)
             except nx.NetworkXNoPath:
-                st.warning(t("Между выбранными точками нет связного пути для этого режима.",
-                             "Бұл режимде нүктелер арасында жол жоқ.", "No connected path for this travel mode."))
+                st.warning(t("Выберите две разные точки рядом с доступными улицами или смените режим движения.",
+                             "Көше бойынан екі бөлек нүкте таңдаңыз немесе қозғалыс түрін ауыстырыңыз.",
+                             "Pick two different points near accessible streets or change travel mode."))
         if results:
-            for result, label, stroke, width in zip(results,[label_a,label_b],["#e6813e","#087F6D"],[9,5]):
+            for position, anchor in zip((start,stop), results[0]["anchors"]):
+                if position != anchor:
+                    folium.PolyLine([position,anchor],color="#536467",weight=3,dash_array="6 5").add_to(m)
+            m.fit_bounds([start,stop],padding=(75,75),max_zoom=16)
+            for result, label, stroke, width in zip(results,[label_a,label_b],["#dc6425","#00886d"],[10,5]):
                 group = folium.FeatureGroup(name=label).add_to(m)
                 for pa,pb,segment in result["segments"]:
                     folium.PolyLine([pa,pb], color=stroke, weight=width,
@@ -485,6 +503,8 @@ with panel:
             p = (clicked["lat"], clicked["lng"])
             if s <= p[0] <= n and w <= p[1] <= e:
                 S.endpoints[endpoint] = p
+                if endpoint == "A":
+                    S.route_next = "B"
                 st.rerun()
             st.warning(t("Выберите точку внутри сетки.", "Тор ішіндегі нүктені таңдаңыз.", "Choose a point inside the grid."))
         if results:
@@ -493,6 +513,11 @@ with panel:
                                   label_b:{names[k]:results[1][k] for k in fields}})
             table[t("Разница","Айырма","Difference")] = table[label_b]-table[label_a]
             st.dataframe(table.round(2), width="stretch")
+            snap_a,snap_b = results[0]["offsets"]
+            st.caption(t("Пунктир — привязка к дороге, расстояние и время рассчитаны по графу.",
+                         "Үзік сызық — жолға жалғау. Қашықтық пен уақыт жол желісі бойынша есептелді.",
+                         "Dashed lines show snapping to streets. Distance and time use the street network.")
+                       + f" A ≈ {snap_a:.0f} m · B ≈ {snap_b:.0f} m")
             if results[0]["segments"] == results[1]["segments"]:
                 st.info(t("Оба критерия выбрали один путь.", "Екі критерий де бір бағытты таңдады.",
                           "Both criteria selected the same path."))
@@ -536,16 +561,43 @@ with panel:
             return table
 
         if S.page == 3:
-            def reset():
-                S.amounts = [0] * len(labels)
-                for i in range(len(labels)):
-                    S.pop(f"quantity{i}", None)
+            st.caption(t("Выберите участок на карте. Затем добавьте деревья, навесы или зелёную зону.",
+                         "Картадан аймақ таңдаңыз. Содан кейін ағаш, қалқа немесе жасыл аймақ қосыңыз.",
+                         "Select a map zone, then add trees, shade structures or planted areas."))
+            result_slot = st.container()
 
-            st.button(t("Сбросить", "Тазалау", "Reset"), on_click=reset)
-            S.amounts = [st.number_input(label, 0, int(catalog[i,4]), int(S.amounts[i]), key=f"quantity{i}")
-                         for i, label in enumerate(labels)]
+            def set_amounts(amounts):
+                S.amounts = list(amounts)
+                S.scenario_state = 1 if any(amounts) else 0
+                for i, count in enumerate(amounts):
+                    S[f"quantity{i}"] = count
+
+            quick = t("Быстрые сценарии","Дайын сценарийлер","Quick scenarios")
+            with st.expander(quick):
+                presets = [
+                    (t("20 засухоустойчивых деревьев","Қуаңшылыққа төзімді 20 ағаш","20 drought-tolerant trees"),[0,20,0,0,0]),
+                    (t("6 навесов","6 қалқа","6 shade structures"),[0,0,6,0,0]),
+                    (t("Сбросить","Тазалау","Reset"),[0,0,0,0,0]),
+                ]
+                for i,(label,amounts) in enumerate(presets):
+                    st.button(label,key=f"scenario_preset{i}",on_click=set_amounts,args=(amounts,),width="stretch")
+            for i,label in enumerate(labels):
+                key = f"quantity{i}"
+                S.setdefault(key, int(S.amounts[i]))
+                S.amounts[i] = st.number_input(label, min_value=0, max_value=int(catalog[i,4]), key=key,
+                    on_change=lambda: S.update(scenario_state=1))
             after,cost,water = simulate(zone, S.amounts, catalog, model)
             after["priority"] = round(float(index_score(after, S.weights)),1)
+            with result_slot:
+                st.caption(t("Расчёт для выбранного участка","Таңдалған аймақтың есебі","Selected zone estimate") + f" · {zone.name}")
+                left,right = st.columns(2)
+                left.metric(names["heat"],f"{zone.heat:g} → {after.heat:g}")
+                right.metric(names["shade"],f"{after.shade:.1f}%",delta=f"{after.shade-zone.shade:+.1f} pp")
+                st.caption(f'{names["cost"]} · {cost:,.0f}     |     {names["water"]} · {water:,.1f}')
+                if any(S.amounts) and zone.heat == after.heat:
+                    st.caption(t("Индекс округляется. Малые изменения могут сначала проявиться в доле тени.",
+                                 "Индекс дөңгелектеледі. Шағын өзгерістер алдымен көлеңке үлесінен көрінуі мүмкін.",
+                                 "The index is rounded. Small changes may first appear in shade coverage."))
             scenario_labels = [before_label, after_label]
             if S.get("scenario_state", 0) == 1:
                 map_rows = frame.assign(heat=frame.heat.where(frame.index!=zone.name, after.heat))
@@ -568,38 +620,65 @@ with panel:
                        f'<h1>QalaTwin · {title}</h1><p>{zone.name} · {escape(source)} · {weather:g} °C</p>'
                        f'<ul>{quantities}</ul>{report.round(2).to_html()}<p>MODELLED DATA</p></html>')
             st.download_button(f"{title} · HTML",content,"qala-before-after.html","text/html")
-            name = st.text_input(t("Название сценария","Сценарий атауы","Scenario name"), max_chars=80, key="scenario_name")
-            if st.button(t("Сохранить сценарий","Сценарийді сақтау","Save scenario"),
-                         disabled=not name.strip() or len(S.scenarios) >= MAX_SCENARIOS):
+            with st.form("save_scenario", clear_on_submit=True):
+                name = st.text_input(t("Название сценария","Сценарий атауы","Scenario name"), max_chars=80)
+                save = st.form_submit_button(t("Сохранить сценарий","Сценарийді сақтау","Save scenario"),
+                                             disabled=len(S.scenarios) >= MAX_SCENARIOS)
+            if save and not name.strip():
+                st.warning(t("Укажите название сценария.","Сценарийдің атауын енгізіңіз.","Enter a scenario name."))
+            if save and name.strip():
                 S.scenarios.append(dict(name=name.strip(), zone=zone.name,
                     date=datetime.now(timezone.utc).isoformat(), amounts=dict(zip(labels,S.amounts)),
                     before={key:float(zone[key]) for key in METRICS},
                     after={key:float(after[key]) for key in METRICS},
                     cost=float(cost), water=float(water),
                     source=source))
-                st.success(t("Сценарий сохранён в этой сессии.", "Сценарий осы сессияда сақталды.",
-                             "Scenario saved for this session."))
-            with st.expander(t("Архив сценариев","Сценарийлер мұрағаты","Scenario archive")):
+                st.success(t("Сценарий добавлен. Для доступа после перезагрузки откройте архив.",
+                             "Сценарий қосылды. Қайта жүктегеннен кейін ашу үшін мұрағатты пайдаланыңыз.",
+                             "Scenario added. Use the archive to recover it after reload."))
+            with st.expander(t("Архив сценариев","Сценарийлер мұрағаты","Scenario archive"),
+                             key="archive_panel", on_change="rerun"):
+                def add_archive(extra):
+                    known = {(item["name"],item["zone"],item["date"]) for item in S.scenarios}
+                    new = []
+                    for item in extra:
+                        identity = (item["name"],item["zone"],item["date"])
+                        if identity not in known:
+                            new.append(item)
+                            known.add(identity)
+                    if len(S.scenarios) + len(new) > MAX_SCENARIOS:
+                        raise ValueError("Scenario limit exceeded")
+                    S.scenarios.extend(new)
+                    st.success(t("Сценарии восстановлены.", "Сценарийлер қалпына келтірілді.", "Scenarios restored."))
+
+                if enabled():
+                    if st.button(t("Сохранить на сервере","Серверге сақтау","Save to cloud"),
+                                 disabled=not S.scenarios or S.get("archived_count") == len(S.scenarios)):
+                        try:
+                            S.recovery_code = store_scenarios(S.scenarios)
+                            S.archived_count = len(S.scenarios)
+                        except (BlobError, ValueError):
+                            st.error(t("Не удалось сохранить архив.","Мұрағат сақталмады.","Could not save the archive."))
+                    if S.get("recovery_code"):
+                        st.caption(t("Сохраните закрытый код восстановления. Он даёт доступ к архиву.",
+                                     "Қалпына келтіру кодын сақтаңыз. Код мұрағатқа қол жеткізуге мүмкіндік береді.",
+                                     "Keep this recovery code private. It grants access to the archive."))
+                        st.code(S.recovery_code, language=None)
+                    with st.form("cloud_recovery", clear_on_submit=True):
+                        code = st.text_input(t("Код восстановления","Қалпына келтіру коды","Recovery code"),type="password",max_chars=43)
+                        if st.form_submit_button(t("Открыть архив","Мұрағатты ашу","Restore archive")):
+                            try:
+                                add_archive(restore_scenarios(code.strip()))
+                            except (BlobError, ValueError):
+                                st.error(t("Архив или код недоступен.","Мұрағат не код қолжетімсіз.","Archive or code unavailable."))
                 uploaded = st.file_uploader(t("Импорт JSON","JSON импорттау","Import JSON"), type=["json"],
                                             max_upload_size=1, key="scenario_import")
                 if uploaded and st.button(t("Добавить сценарии","Сценарийлерді қосу","Add scenarios")):
                     try:
-                        extra = read_archive(uploaded.getvalue())
-                        known = {(item["name"],item["zone"],item["date"]) for item in S.scenarios}
-                        additions = []
-                        for item in extra:
-                            identity = (item["name"],item["zone"],item["date"])
-                            if identity not in known:
-                                additions.append(item)
-                                known.add(identity)
-                        if len(S.scenarios) + len(additions) > MAX_SCENARIOS:
-                            raise ValueError("Scenario limit exceeded")
+                        add_archive(read_archive(uploaded.getvalue()))
                     except (ValueError, OverflowError):
                         st.error(t("Архив некорректен или превышен лимит.", "Мұрағат жарамсыз немесе шектен асады.",
                                    "The archive is invalid or exceeds the limit."))
-                    else:
-                        S.scenarios.extend(additions)
-                        st.success(t("Сценарии импортированы.", "Сценарийлер импортталды.", "Scenarios imported."))
                 if S.scenarios:
                     st.download_button(t("Скачать архив JSON","JSON мұрағатын жүктеу","Download JSON archive"),
                                        json.dumps(S.scenarios,ensure_ascii=False,allow_nan=False),
@@ -728,6 +807,30 @@ with panel:
                 st.caption(t("Фактическое измерение NOAA на станции аэропорта за пределами сетки.",
                              "NOAA-ның тордан тыс әуежай станциясындағы нақты өлшемі.",
                              "NOAA field observation at the airport station outside the analytical grid."))
+        with st.expander(t("Полевые измерения","Далалық өлшемдер","Field measurements")):
+            st.caption(t("Загрузите CSV из трёх или более ячеек. Измерения воздуха, влажности и тени должны быть сделаны в пределах 30 минут. Время указывайте с часовым поясом.",
+                         "Кемінде үш ұяшықтың CSV файлын жүктеңіз. Ауа, ылғалдылық және көлеңке өлшемдерінің аралығы 30 минуттан аспасын. Уақыт белдеуін көрсетіңіз.",
+                         "Upload a CSV covering three or more cells within 30 minutes. Include the timezone in timestamps."))
+            st.caption(t("Установите температурный сценарий на время замеров. Сравнение проверяет ранжирование индекса по Humidex, а не прогноз температуры воздуха.",
+                         "Температура сценарийін өлшеу уақытына қойыңыз. Салыстыру индекс ретін Humidex бойынша тексереді.",
+                         "Match the temperature scenario to the campaign. This compares index rankings with Humidex."))
+            st.download_button(t("Шаблон CSV","CSV үлгісі","CSV template"),",".join(COLUMNS)+"\n","qala-field.csv","text/csv")
+            measurements = st.file_uploader(t("Измерения CSV","Өлшемдер CSV","Measurement CSV"),type="csv",max_upload_size=1)
+            if measurements is not None:
+                try:
+                    paired, rho, error = validate_measurements(measurements.getvalue(),frame)
+                except (ValueError, UnicodeError, OverflowError):
+                    st.error(t("Проверьте столбцы, единицы, координаты, часовой пояс и окно замеров.",
+                               "Бағандарды, өлшем бірліктерін, координаттарды, уақыт белдеуін және өлшеу аралығын тексеріңіз.",
+                               "Check the columns, units, coordinates, timezone and sampling window."))
+                else:
+                    left,right = st.columns(2)
+                    left.metric("Spearman ρ",f"{rho:.2f}" if pd.notna(rho) else "—")
+                    right.metric(t("MAE тени, п.п.","Көлеңке MAE, п.т.","Shade MAE, pp"),f"{error:.1f}")
+                    visible = paired.rename(columns={**names,"humidex":"Humidex",
+                        "shade_pct": t("Измеренная тень, %","Өлшенген көлеңке, %","Measured shade, %")})
+                    st.dataframe(visible.round(2),width="stretch")
+                    download(visible,"qala-field-validation")
         chart = pd.DataFrame({"feature":[names[k] for k in FEATURES],"weight":model.feature_importances_}).sort_values("weight")
         st.bar_chart(chart, x="feature", y="weight", horizontal=True, color="#087F6D",
                      x_label=t("Важность","Маңыздылық","Importance"), y_label="")

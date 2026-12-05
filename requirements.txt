@@ -10,3 +10,4 @@ requests>=2.32,<3
 shapely>=2,<3
 pydeck>=0.9,<1
 pyarrow>=19,<20
+vercel-blob==0.6.2

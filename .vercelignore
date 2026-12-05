@@ -5,3 +5,8 @@ __pycache__
 **/__pycache__
 .streamlit/secrets.toml
 heat_model.joblib
+
+node_modules
+
+node_modules
+.env*
